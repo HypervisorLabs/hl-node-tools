@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+echo "default via 192.0.2.1 dev eth0 proto static"

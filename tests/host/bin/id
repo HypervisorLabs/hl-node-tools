@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fake root for -u; everything else goes to the real id.
+if [ "${1:-}" = -u ] && [ $# -eq 1 ]; then echo "${FAKE_UID:-0}"; exit 0; fi
+exec /usr/bin/id "$@"

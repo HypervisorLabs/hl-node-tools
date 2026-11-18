@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Fake sysctl over $FAKE/sysctl/<key>.
+set -uo pipefail
+F="${FAKE:?}"; D="$F/sysctl"; mkdir -p "$D"
+printf 'sysctl %s\n' "$*" >> "$F/calls"
+setkv() { local k="${1%%=*}" v="${1#*=}"; k="${k//[[:space:]]/}"; v="$(echo "$v" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"; printf '%s\n' "$v" > "$D/$k"; }
+case "${1:-}" in
+  -n) [ -f "$D/$2" ] && cat "$D/$2" || exit 255 ;;
+  --system)
+    for f in "$HLNT_ROOT"/usr/lib/sysctl.d/*.conf "$HLNT_ROOT"/etc/sysctl.d/*.conf; do
+      [ -f "$f" ] || continue
+      grep -E '^[[:space:]]*[a-z]' "$f" | while IFS= read -r l; do setkv "$l"; done
+    done ;;
+  -q|-w) shift; [ "${1:-}" = -w ] && shift; setkv "$1" ;;
+  *) echo "fake sysctl: unsupported: $*" >&2; exit 1 ;;
+esac

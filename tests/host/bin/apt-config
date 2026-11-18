@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Fake apt-config: resolves APT::Periodic keys from the fake apt.conf.d (+ -c file).
+printf 'apt-config %s\n' "$*" >> "${FAKE:?}/calls"
+files=("$HLNT_ROOT"/etc/apt/apt.conf.d/*)
+if [ "${1:-}" = -c ]; then files+=("$2"); shift 2; fi
+for f in "${files[@]}"; do [ -f "$f" ] && grep -hE '^[[:space:]]*APT::Periodic::' "$f"; done \
+  | sed -E 's/^[[:space:]]*(APT::Periodic::[A-Za-z-]+)[[:space:]]+"([^"]*)";.*/\1 "\2";/'

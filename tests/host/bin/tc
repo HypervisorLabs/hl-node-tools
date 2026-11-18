@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Fake tc over $FAKE/tc/<dev>.
+set -uo pipefail
+F="${FAKE:?}"; D="$F/tc"; mkdir -p "$D"
+printf 'tc %s\n' "$*" >> "$F/calls"
+[ "$1" = qdisc ] || exit 1
+op="$2"; dev="$4"; f="$D/$dev"
+case "$op" in
+  show) cat "$f" 2>/dev/null ;;
+  replace)
+    shift 4
+    if [ "$1" = root ] && [ "${2:-}" = handle ]; then printf 'qdisc mq 1: root\n' > "$f"
+    elif [ "$1" = root ]; then printf 'qdisc %s 8001: root refcnt 2\n' "$2" > "$f"
+    else printf 'qdisc %s 0: parent %s\n' "$3" "$2" >> "$f"; fi ;;
+  del) printf 'qdisc %s 0: root refcnt 2\n' "$(cat "$F/sysctl/net.core.default_qdisc" 2>/dev/null || echo pfifo_fast)" > "$f" ;;
+esac

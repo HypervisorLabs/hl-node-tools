@@ -172,10 +172,15 @@ class Helpers(unittest.TestCase):
 
     def test_names_never_literal_in_scripts(self):
         """The program names must be assembled at runtime in our own code, so that
-        grepping a command line can never find them (see upgrade/README.md)."""
-        root = os.path.join(HERE, "..", "upgrade")
+        grepping a command line can never find them (see upgrade/README.md).
+        Covers the host scripts too: their installed file names carry no program
+        name either, so no child command they start ever has one on its argv."""
+        top = os.path.join(HERE, "..")
+        root = os.path.join(top, "upgrade")
         bad = ("hl-" "node", "hl-" "visor")
-        for path in glob.glob(os.path.join(root, "*.sh")) + glob.glob(os.path.join(root, "lib", "*")):
+        host = [p for d in ("lib", "sysctl", "firewall", "host", "disk", "systemd")
+                for p in glob.glob(os.path.join(top, d, "*.sh"))]
+        for path in glob.glob(os.path.join(root, "*.sh")) + glob.glob(os.path.join(root, "lib", "*")) + host:
             if not os.path.isfile(path):
                 continue
             for n, line in enumerate(open(path), 1):

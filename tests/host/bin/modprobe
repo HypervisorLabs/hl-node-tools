@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+printf 'modprobe %s\n' "$*" >> "${FAKE:?}/calls"
+f="$HLNT_ROOT/proc/sys/net/ipv4/tcp_available_congestion_control"
+grep -qw bbr "$f" || sed -i 's/$/ bbr/' "$f"

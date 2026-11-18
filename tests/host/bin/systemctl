@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Fake systemctl over $FAKE/systemd. Logs every call to $FAKE/calls.
+set -uo pipefail
+F="${FAKE:?}"; S="$F/systemd"; mkdir -p "$S"
+printf 'systemctl %s\n' "$*" >> "$F/calls"
+now=0; args=(); for a in "$@"; do case "$a" in --now) now=1 ;; --quiet|-q|--no-pager) ;; *) args+=("$a") ;; esac; done
+set -- "${args[@]}"
+cmd="${1:-}"; shift || true
+dropin() { [ -f "$HLNT_ROOT/etc/systemd/system/$1.d/99-no-start-limit.conf" ]; }
+case "$cmd" in
+  show)
+    prop=""; unit=""
+    while [ $# -gt 0 ]; do case "$1" in -p) shift; prop="$1" ;; --value) ;; *) unit="$1" ;; esac; shift; done
+    case "$prop" in
+      LoadState) if [ -e "$S/$unit.masked" ]; then echo masked; else echo loaded; fi ;;
+      StartLimitIntervalUSec) if dropin "$unit"; then echo 0; else echo 10s; fi ;;
+      StartLimitBurst) if dropin "$unit"; then echo 0; else echo 5; fi ;;
+      MainPID) echo 4242 ;;
+      Result) echo success ;;
+      *) echo "" ;;
+    esac ;;
+  is-enabled)
+    u="$1"
+    if [ -e "$S/$u.masked" ]; then echo masked
+    elif [ -e "$S/$u.enabled" ]; then echo enabled
+    else echo disabled; exit 1; fi ;;
+  is-active) if [ -e "$S/$1.active" ]; then echo active; else echo inactive; exit 3; fi ;;
+  mask) for u in "$@"; do : > "$S/$u.masked"; done ;;
+  unmask) for u in "$@"; do rm -f "$S/$u.masked"; done ;;
+  enable) for u in "$@"; do : > "$S/$u.enabled"; [ "$now" = 0 ] || : > "$S/$u.active"; done ;;
+  disable) for u in "$@"; do rm -f "$S/$u.enabled"; [ "$now" = 0 ] || rm -f "$S/$u.active"; done ;;
+  start) for u in "$@"; do : > "$S/$u.active"; done ;;
+  stop) for u in "$@"; do rm -f "$S/$u.active"; done ;;
+  daemon-reload|restart|reload) ;;
+  *) echo "fake systemctl: unsupported: $cmd" >&2; exit 1 ;;
+esac
+exit 0
