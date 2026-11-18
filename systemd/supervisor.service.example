@@ -1,18 +1,24 @@
-# hl-node-supervisor.service.example
+# supervisor.service.example
 #
 # A systemd unit for the Hyperliquid node supervisor binary (the one that
-# downloads and runs the node itself). Copy to
+# downloads and runs the node itself). install-supervisor-unit.sh renders and
+# installs it (plan/apply/revert/status, with a backup). By hand: copy to
 # /etc/systemd/system/<name>.service, substitute the @PLACEHOLDERS@, then:
 #
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now <name>.service
+#
+# Choose a unit name WITHOUT the supervisor's or the node's program name in it
+# (the installer defaults to hlsup.service): every `systemctl restart <name>`
+# puts the name on a command line, which is the argv trap described below.
 #
 # 🔴 READ systemd/README.md BEFORE YOU TAIL THIS UNIT'S LOGS. The node performs a
 # scan of /proc at startup and PANICS if any other running process has the
 # supervisor's or the node's program name anywhere in its argv. `journalctl -u
 # <that name> -f` is exactly such a process. See README.md for the two safe ways.
 #
-# @NODE_USER@ / @NODE_HOME@ are substituted at install time. systemd will not
+# @NODE_USER@ / @NODE_GROUP@ / @NODE_HOME@ / @VISOR_PATH@ / @EXEC_ARGS@ / @SYSLOG_ID@ are
+# substituted at install time. systemd will not
 # expand $HOME for a User= service, so the identity has to be written in. Leaving
 # the placeholders in place makes the unit fail to start, which is deliberate —
 # a unit that starts with a wrong user is much harder to notice.
@@ -31,13 +37,15 @@ Wants=network-online.target
 
 [Service]
 User=@NODE_USER@
-Group=@NODE_USER@
+Group=@NODE_GROUP@
 WorkingDirectory=@NODE_HOME@
 
 # Replace with your own flag set. Each --write-* flag costs real disk: on a
 # mainnet node the raw book-diff stream alone is multiple GB per hour. Turn on
 # only what you consume, and pair any --write-* flag with the pruner in ../disk/.
-ExecStart=@NODE_HOME@/hl-visor run-non-validator --serve-info
+# @VISOR_PATH@ is the supervisor binary, usually in @NODE_HOME@; @EXEC_ARGS@
+# defaults to `run-non-validator --serve-info`.
+ExecStart=@VISOR_PATH@ @EXEC_ARGS@
 
 # ---------------------------------------------------------------------------
 # Restart policy
@@ -69,11 +77,12 @@ Environment=RUST_BACKTRACE=1
 StandardOutput=journal
 StandardError=journal
 # 🔴 A NEUTRAL SYSLOG IDENTIFIER, ON PURPOSE. With this set you can tail the
-# journal with `journalctl -t hlsup -f`, whose argv contains NEITHER the
+# journal with `journalctl -t hlsup -f` (hlsup is the installer's default),
+# whose argv contains NEITHER the
 # supervisor's nor the node's program name — so it cannot trip the /proc
 # self-scan. This one line removes the need for any special tooling. See
 # README.md.
-SyslogIdentifier=hlsup
+SyslogIdentifier=@SYSLOG_ID@
 
 # ---------------------------------------------------------------------------
 # Resource limits
@@ -122,7 +131,12 @@ PrivateTmp=true
 # Mounts /usr, /boot and /etc read-only for this unit. Everything the node needs
 # to write must then be named in ReadWritePaths.
 ProtectSystem=strict
-ReadWritePaths=@NODE_HOME@/hl
+# The WHOLE home, not just @NODE_HOME@/hl: the supervisor downloads the node
+# binary, replaces it on every release, and keeps its gossip override file at the
+# top of the home directory. With only hl/ writable the first release after
+# install cannot land (ProtectSystem=strict makes everything else read-only), which
+# looks like a node that "will not upgrade" rather than a sandboxing problem.
+ReadWritePaths=@NODE_HOME@
 
 [Install]
 WantedBy=multi-user.target

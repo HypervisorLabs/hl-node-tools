@@ -1,13 +1,48 @@
 #!/usr/bin/env bash
 #
-# gossip-connection-ceiling.sh — put a GLOBAL concurrent-connection ceiling in
-# front of the node's gossip listener on TCP/4001.
+# gossip-connection-ceiling.sh: a GLOBAL concurrent-connection ceiling in front
+# of the node's gossip listener (TCP/4001), kept at position 1 and re-placed at
+# every boot.
 #
-#   ./gossip-connection-ceiling.sh --dry-run          show the rules, change nothing
-#   sudo ./gossip-connection-ceiling.sh --apply       install (iptables)
-#   sudo ./gossip-connection-ceiling.sh --apply --forward   also cover FORWARD
-#   ./gossip-connection-ceiling.sh --status           show the installed rules + counters
-#   sudo ./gossip-connection-ceiling.sh --remove      take it back out
+#   ./firewall/gossip-connection-ceiling.sh plan          show what apply would do
+#   sudo ./firewall/gossip-connection-ceiling.sh apply    install + boot unit
+#   sudo ./firewall/gossip-connection-ceiling.sh revert   take it back out
+#   sudo ./firewall/gossip-connection-ceiling.sh status   rules, position, counters
+#
+# Options (or the same keys in --env-file FILE):
+#   --port N          gossip port (GOSSIP_PORT, default 4001)
+#   --ceiling N       concurrent inbound connections allowed (GOSSIP_CONN_CEILING,
+#                     default 24; see "how to choose it" below)
+#   --chains "LIST"   chains to guard (CEILING_CHAINS, default INPUT):
+#                       INPUT        node on the host network
+#                       FORWARD      node in a network namespace, DNAT'd in
+#                       DOCKER-USER  node in a Docker container with a published
+#                                    port (matched on the ORIGINAL destination
+#                                    port, so a remapped port still matches)
+#   --forward         shorthand for --chains "INPUT FORWARD" (older flag)
+#   --no-boot-unit    do not install hlnt-gossip-ceiling.service
+#
+# The older flags still work: --dry-run (plan), --apply, --status, --remove.
+# Every verb needs root except plan, which still reads iptables and so usually
+# needs it too. iptables only; ceiling.nft is the nftables form.
+#
+# WHAT CHANGED FROM THE FIRST VERSION, AND WHY
+# --------------------------------------------
+# * apply PURGES every global (mask 0) connlimit rule on the port, not only an
+#   exact copy of the current one. An exact-match delete left a ceiling from an
+#   older value sitting in the chain, where the first (lower) ceiling wins and a
+#   change of value silently does nothing.
+# * status grades the rule's POSITION, not its presence. A ceiling below an
+#   accept rule for the port is evaluated for nobody who can reach the node,
+#   and passes every existence check. We shipped exactly that: a firewall
+#   script re-inserted its own allowlist jump at position 1 on every start and
+#   demoted the ceiling below it.
+# * apply installs a boot unit that re-places the rule at position 1 after the
+#   other firewall tools (netfilter-persistent, ufw, firewalld, docker) have
+#   built their chains. Without it the ceiling is gone after a reboot.
+# * Purge-then-insert leaves a sub-millisecond window with no ceiling. That is
+#   the safe direction: an absent ceiling fails OPEN (peers are admitted). Never
+#   invert it into insert-then-purge.
 #
 # THE PROBLEM THIS SOLVES
 # -----------------------
@@ -66,112 +101,314 @@
 # table you are reading.
 
 set -euo pipefail
+# Relative on purpose: child commands then carry the path the operator typed,
+# never an absolute path that may contain the node's program name (this
+# repository's own name does). See lib/hlnt.sh, argv_guard.
+HERE="$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=lib/hlnt.sh
+. "$HERE/../lib/hlnt.sh"
 
-# ---------------------------------------------------------------------------
-# Tunables
-# ---------------------------------------------------------------------------
+TOOL=gossip-ceiling
+COMMENT="hlnt-gossip-ceiling"
+LEGACY_COMMENT="${HLNT_NODE_NAME} gossip concurrency ceiling"   # rules from the first version
+ENV_DST="$HLNT_ETC/gossip-ceiling.env"
+UNIT_NAME="hlnt-gossip-ceiling.service"
 
-# The gossip port. Only the port number matters for this rule.
-PORT="${GOSSIP_PORT:-4001}"
+# HOW TO CHOOSE THE CEILING: comfortably BELOW the listener's real accept-queue
+# depth (the Send-Q column of `ss -ltn` on the listening socket, NOT somaxconn)
+# and comfortably ABOVE the number of peers you expect, counting that one peer
+# may hold several connections. With a 128-slot queue and a couple of dozen
+# real peers, 24 leaves the queue ~5x headroom. Read the real depth first.
+GOSSIP_PORT="${GOSSIP_PORT:-4001}"
+GOSSIP_CONN_CEILING="${GOSSIP_CONN_CEILING:-24}"
+CEILING_CHAINS="${CEILING_CHAINS:-INPUT}"
+BOOT_UNIT=1
+VERB=""
 
-# The global ceiling on simultaneously-open inbound connections to $PORT.
-#
-# HOW TO CHOOSE IT: it must be comfortably BELOW the listener's accept-queue
-# depth (read the Send-Q column of `ss -ltn` for the listening socket — NOT
-# somaxconn), and comfortably ABOVE the number of peers you actually expect,
-# counting the fact that a single peer may hold more than one connection to you.
-# With a 128-slot queue and a couple of dozen real peers, 24 leaves the queue
-# ~5x headroom over the ceiling. Raise it only after you have read the real
-# queue depth.
-CEILING="${GOSSIP_CONN_CEILING:-24}"
-
-MODE=status
-CHAINS=(INPUT)
-
-for arg in "$@"; do
-  case "$arg" in
-    --apply)    MODE=apply ;;
-    --dry-run)  MODE=dryrun ;;
-    --status)   MODE=status ;;
-    --remove)   MODE=remove ;;
-    --forward)  CHAINS=(INPUT FORWARD) ;;
-    -h|--help)  sed -n '2,12p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port) shift; GOSSIP_PORT="${1:?--port needs a number}" ;;
+    --ceiling) shift; GOSSIP_CONN_CEILING="${1:?--ceiling needs a number}" ;;
+    --chains) shift; CEILING_CHAINS="${1:?--chains needs a list}" ;;
+    --forward) CEILING_CHAINS="INPUT FORWARD" ;;
+    --no-boot-unit) BOOT_UNIT=0 ;;
+    --env-file) shift; hlnt_load_env "${1:?--env-file needs a path}" ;;
+    reassert) VERB=reassert ;;
+    -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
+    *) v="$(hlnt_verb "$1")" || die 2 "unknown argument: $1 (verbs: plan apply revert status)"; VERB="$v" ;;
   esac
+  shift
 done
+# The first version defaulted to a status report with no argument; keep that.
+[ -n "$VERB" ] || VERB=status
+argv_guard
 
-command -v iptables >/dev/null 2>&1 || {
-  echo "iptables not found. See ceiling.nft in this directory for the nftables form." >&2
-  exit 1
+case "$GOSSIP_PORT" in ''|*[!0-9]*) die 2 "port must be a number, got '$GOSSIP_PORT'" ;; esac
+case "$GOSSIP_CONN_CEILING" in ''|*[!0-9]*) die 2 "ceiling must be a number, got '$GOSSIP_CONN_CEILING'" ;; esac
+[ "$GOSSIP_CONN_CEILING" -ge 4 ] || die 3 "a ceiling below 4 would shed your own upstreams; got $GOSSIP_CONN_CEILING"
+[ "$GOSSIP_PORT" != 4002 ] || die 3 "refusing to put a ceiling on 4002: new peers dial it to admit you (see header)"
+for c in $CEILING_CHAINS; do
+  case "$c" in INPUT|FORWARD|DOCKER-USER) ;; *) die 2 "unsupported chain '$c' (INPUT, FORWARD, DOCKER-USER)" ;; esac
+done
+command -v iptables >/dev/null 2>&1 || die 1 "iptables not found. ceiling.nft in this directory is the nftables form."
+
+# The rule, minus the chain. DOCKER-USER sees packets after Docker's DNAT, so
+# the destination port there is the CONTAINER's; matching the conntrack
+# original destination port keeps the rule right when -p maps 4001 elsewhere.
+rule_args() {
+  local chain="$1"
+  if [ "$chain" = DOCKER-USER ]; then
+    printf '%s\n' -p tcp --syn -m conntrack --ctorigdstport "$GOSSIP_PORT" --ctdir ORIGINAL
+  else
+    printf '%s\n' -p tcp --syn --dport "$GOSSIP_PORT"
+  fi
+  printf '%s\n' -m connlimit --connlimit-above "$GOSSIP_CONN_CEILING" --connlimit-mask 0 \
+    -m comment --comment "$COMMENT" -j REJECT --reject-with tcp-reset
 }
 
-# The rule body, shared by insert, delete and match. Kept in one array so the
-# rule that is REMOVED is byte-identical to the one that was INSERTED — a
-# mismatched delete is how half-removed rules accumulate.
-rule_args=(
-  -p tcp --syn --dport "$PORT"
-  -m connlimit --connlimit-above "$CEILING" --connlimit-mask 0
-  -m comment --comment "hl-node gossip concurrency ceiling"
-  -j REJECT --reject-with tcp-reset
-)
+# chain_rules CHAIN: the chain's rules as `iptables -S` prints them, numbered
+# from 1 (line 1 of -S is the -P/-N line, not a rule: getting that wrong is how
+# "position 1" grades as 2).
+chain_rules() { iptables -S "$1" 2>/dev/null | tail -n +2 | nl -ba -w1 -s$'\t'; }
+chain_exists() { iptables -S "$1" >/dev/null 2>&1; }
 
-run() {
-  if [ "$MODE" = apply ] || [ "$MODE" = remove ]; then
-    printf '  $ %s\n' "$*"
-    "$@"
-  else
-    printf '  would run: %s\n' "$*"
+# classify LINE: ours | global (someone else's mask-0 ceiling on the port) |
+# other-connlimit (a per-source limit on the port: reported, left alone) | -
+classify() {
+  local r="$1"
+  case "$r" in
+    *"$COMMENT"*|*"$LEGACY_COMMENT"*) echo ours; return ;;
+  esac
+  if printf '%s\n' "$r" | grep -Eq -- "--(dport|ctorigdstport) $GOSSIP_PORT( |\$)" \
+     && printf '%s\n' "$r" | grep -q -- '-m connlimit'; then
+    if printf '%s\n' "$r" | grep -q -- '--connlimit-mask 0'; then echo global; else echo other-connlimit; fi
+    return
+  fi
+  echo -
+}
+
+# chain_ok CHAIN: exactly one ceiling, ours, at rule 1, with the wanted value.
+chain_ok() {
+  local chain="$1" n r k first="" count=0
+  while IFS=$'\t' read -r n r; do
+    k="$(classify "$r")"
+    case "$k" in ours|global)
+      count=$((count + 1))
+      [ -n "$first" ] || first="$n:$k:$r" ;;
+    esac
+  done < <(chain_rules "$chain")
+  [ "$count" -eq 1 ] || return 1
+  case "$first" in
+    "1:ours:"*"--connlimit-above $GOSSIP_CONN_CEILING "*) return 0 ;;
+  esac
+  return 1
+}
+
+env_text() {
+  printf '# Installed by hl-node-tools firewall/gossip-connection-ceiling.sh; read by %s at boot.\n' "$UNIT_NAME"
+  printf 'GOSSIP_PORT=%s\nGOSSIP_CONN_CEILING=%s\nCEILING_CHAINS="%s"\n' "$GOSSIP_PORT" "$GOSSIP_CONN_CEILING" "$CEILING_CHAINS"
+}
+
+unit_text() {
+  cat <<UNIT
+# Installed by hl-node-tools firewall/gossip-connection-ceiling.sh. Remove with its revert verb.
+# Re-places the gossip connection ceiling at position 1 after the other
+# firewall tools have built their chains, and fails if it cannot.
+[Unit]
+Description=Gossip port connection ceiling (position 1)
+Wants=network-online.target
+After=network-online.target netfilter-persistent.service ufw.service firewalld.service docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$HLNT_LIBEXEC/firewall/gossip-connection-ceiling.sh reassert --env-file $ENV_DST
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# purge_and_place CHAIN [BACKUP_META]: delete every ceiling on the port (ours,
+# at any value, and anyone's mask-0 one), highest rule number first so the
+# numbers below stay valid, then insert ours at 1. Someone else's purged rules
+# are recorded so revert can put them back.
+purge_and_place() {
+  local chain="$1" meta="${2:-}" n r k nums=() spec
+  while IFS=$'\t' read -r n r; do
+    k="$(classify "$r")"
+    case "$k" in
+      ours) nums+=("$n") ;;
+      global) nums+=("$n"); [ -z "$meta" ] || printf '%s\n' "$r" >> "$meta/purged-$chain" ;;
+      other-connlimit) warn "$chain rule $n is a per-source connlimit on $GOSSIP_PORT; left alone: $r" ;;
+    esac
+  done < <(chain_rules "$chain")
+  local i
+  for ((i = ${#nums[@]} - 1; i >= 0; i--)); do
+    ran "iptables -D $chain ${nums[$i]}"; iptables -D "$chain" "${nums[$i]}"
+  done
+  mapfile -t spec < <(rule_args "$chain")
+  ran "iptables -I $chain 1 ${spec[*]}"
+  iptables -I "$chain" 1 "${spec[@]}"
+}
+
+print_head() {
+  say "first 3 rules of $1:"
+  chain_rules "$1" | head -3 | sed 's/^/       /'
+}
+
+grade_chain() {
+  local chain="$1" n r k first="" count=0
+  if ! chain_exists "$chain"; then fail "$chain: chain does not exist"; return 1; fi
+  while IFS=$'\t' read -r n r; do
+    k="$(classify "$r")"
+    case "$k" in ours|global) count=$((count + 1)); [ -n "$first" ] || first="$n" ;; esac
+  done < <(chain_rules "$chain")
+  print_head "$chain"
+  if [ "$count" -eq 0 ]; then fail "$chain: no connection ceiling on $GOSSIP_PORT"; return 1; fi
+  if [ "$first" != 1 ]; then fail "$chain: the ceiling is rule $first, not rule 1; anything above it that accepts the port bypasses it"; return 1; fi
+  if ! chain_ok "$chain"; then fail "$chain: ceiling at rule 1 but not exactly one at --connlimit-above $GOSSIP_CONN_CEILING (re-run apply)"; return 1; fi
+  ok "$chain: ceiling at rule 1 (--connlimit-above $GOSSIP_CONN_CEILING, mask 0, tcp-reset)"
+}
+
+CHANGES=()
+compute_changes() {
+  local c tmp
+  CHANGES=()
+  for c in $CEILING_CHAINS; do
+    chain_exists "$c" || { CHANGES+=("!chain $c does not exist (is Docker running?)"); continue; }
+    chain_ok "$c" || CHANGES+=("$c: purge every ceiling on $GOSSIP_PORT, insert ours at rule 1 (--connlimit-above $GOSSIP_CONN_CEILING)")
+  done
+  if [ "$BOOT_UNIT" -eq 1 ]; then
+    tmp="$(mktemp)"
+    env_text > "$tmp"; same_content "$tmp" "$ENV_DST" || CHANGES+=("write $ENV_DST")
+    unit_text > "$tmp"; same_content "$tmp" "$HLNT_UNIT_DIR/$UNIT_NAME" \
+      && same_content "$HERE/gossip-connection-ceiling.sh" "$HLNT_LIBEXEC/firewall/gossip-connection-ceiling.sh" \
+      || CHANGES+=("install boot unit $UNIT_NAME")
+    rm -f "$tmp"
+    [ "$(systemctl is-enabled "$UNIT_NAME" 2>/dev/null || true)" = enabled ] || CHANGES+=("enable $UNIT_NAME")
   fi
 }
 
-case "$MODE" in
-  status)
-    for chain in "${CHAINS[@]}"; do
-      printf '== %s (packet/byte counters, rule order matters) ==\n' "$chain"
-      # -L with -v -n shows counters and does not resolve DNS. --line-numbers so
-      # you can see whether the ceiling is actually FIRST.
-      iptables -L "$chain" -v -n --line-numbers | grep -E "dpt:$PORT|Chain|num " || true
-    done
-    printf '\n== listener accept queue (Send-Q is the real depth) ==\n'
-    ss -ltn 2>/dev/null | awk -v p=":$PORT" 'NR==1 || $4 ~ p"$"'
-    ;;
+do_plan() {
+  compute_changes
+  hdr "plan: gossip connection ceiling on $GOSSIP_PORT ($CEILING_CHAINS)"
+  if [ "${#CHANGES[@]}" -eq 0 ]; then ok "nothing to change"; return 0; fi
+  local c; for c in "${CHANGES[@]}"; do
+    case "$c" in '!'*) fail "${c#!}" ;; *) would "$c" ;; esac
+  done
+  say "plan only: nothing was changed"
+}
 
-  dryrun|apply)
-    for chain in "${CHAINS[@]}"; do
-      printf '== %s ==\n' "$chain"
-      # Purge any existing copy first so a re-run cannot stack duplicates. The
-      # `|| true` absorbs the exit 1 from a delete that matched nothing.
-      while iptables -C "$chain" "${rule_args[@]}" 2>/dev/null; do
-        run iptables -D "$chain" "${rule_args[@]}" || true
-      done
-      # 🔴 POSITION 1, ALWAYS. If anything above this rule ACCEPTs traffic to
-      # $PORT — an allowlist jump, a conntrack ESTABLISHED,RELATED accept, a
-      # blanket "trusted subnet" accept — the ceiling is evaluated for nobody who
-      # can actually reach you. It will still show up in `iptables -S` and pass
-      # any existence check, while protecting nothing. We shipped exactly that:
-      # a firewall script re-inserted its own jump at position 1 on every start
-      # and quietly demoted the ceiling below it.
-      #
-      # ⚠ Anything that rebuilds this chain (a firewall unit, ufw reload,
-      # fail2ban, docker) will demote this rule again. Re-run with --apply after
-      # any such event, or have that tool install the ceiling itself.
-      run iptables -I "$chain" 1 "${rule_args[@]}"
-    done
-    if [ "$MODE" = apply ]; then
-      printf '\nInstalled. Verify it is FIRST and that its counters climb:\n'
-      printf '  %s --status\n' "$0"
-      printf '\nRules are NOT persistent across reboot. Persist them with your\n'
-      printf 'distro mechanism (iptables-persistent / netfilter-persistent), and\n'
-      printf 're-assert position 1 after anything else rebuilds the chain.\n'
+do_apply() {
+  need_root apply
+  compute_changes
+  hdr "apply: gossip connection ceiling on $GOSSIP_PORT ($CEILING_CHAINS)"
+  local c
+  for c in "${CHANGES[@]}"; do case "$c" in '!'*) die 3 "${c#!}" ;; esac; done
+  if [ "${#CHANGES[@]}" -eq 0 ]; then ok "already applied; nothing changed"; do_status; return $?; fi
+  hlnt_backup_begin "$TOOL"
+  printf '%s\n' "$CEILING_CHAINS" > "$HLNT_BACKUP/meta/chains"
+  for c in $CEILING_CHAINS; do
+    iptables -S "$c" > "$HLNT_BACKUP/meta/before-$c.rules" 2>/dev/null || true
+    chain_ok "$c" || purge_and_place "$c" "$HLNT_BACKUP/meta"
+  done
+  if [ "$BOOT_UNIT" -eq 1 ]; then
+    [ "$(systemctl is-enabled "$UNIT_NAME" 2>/dev/null || true)" = enabled ] && : > "$HLNT_BACKUP/meta/unit-was-enabled"
+    install_self firewall/gossip-connection-ceiling.sh
+    env_text | write_file "$ENV_DST" 0644 || true
+    unit_text | write_file "$HLNT_UNIT_DIR/$UNIT_NAME" 0644 || true
+    ran "systemctl daemon-reload"; systemctl daemon-reload
+    ran "systemctl enable $UNIT_NAME"; systemctl enable "$UNIT_NAME" >/dev/null 2>&1
+  else
+    say "no boot unit: the rule is gone after a reboot unless something else re-places it"
+  fi
+  do_status
+}
+
+# reassert: what the boot unit runs. No backup, no files: just the rule.
+do_reassert() {
+  need_root reassert
+  local c rc=0
+  for c in $CEILING_CHAINS; do
+    if ! chain_exists "$c"; then fail "$c does not exist"; rc=1; continue; fi
+    chain_ok "$c" || purge_and_place "$c"
+    grade_chain "$c" || rc=1
+  done
+  return "$rc"
+}
+
+do_revert() {
+  need_root revert
+  hdr "revert: gossip connection ceiling"
+  local b any=0 c n r k nums i specs
+  while IFS= read -r b; do
+    [ -n "$b" ] || continue
+    any=1
+    say "reverting $(basename "$b")"
+    if [ ! -e "$b/meta/unit-was-enabled" ] && [ -f "$(p "$HLNT_UNIT_DIR/$UNIT_NAME")" ]; then
+      ran "systemctl disable $UNIT_NAME"; systemctl disable "$UNIT_NAME" >/dev/null 2>&1 || true
     fi
-    ;;
-
-  remove)
-    for chain in "${CHAINS[@]}"; do
-      while iptables -C "$chain" "${rule_args[@]}" 2>/dev/null; do
-        run iptables -D "$chain" "${rule_args[@]}" || true
+    for c in $(cat "$b/meta/chains" 2>/dev/null || echo "$CEILING_CHAINS"); do
+      chain_exists "$c" || continue
+      nums=()
+      while IFS=$'\t' read -r n r; do
+        [ "$(classify "$r")" = ours ] && nums+=("$n")
+      done < <(chain_rules "$c")
+      for ((i = ${#nums[@]} - 1; i >= 0; i--)); do
+        ran "iptables -D $c ${nums[$i]}"; iptables -D "$c" "${nums[$i]}"
       done
+      # Put back anyone else's ceiling that apply purged, in its old order.
+      if [ -s "$b/meta/purged-$c" ]; then
+        mapfile -t specs < <(tac "$b/meta/purged-$c")
+        for r in "${specs[@]}"; do
+          ran "iptables -I $c 1 ${r#-A "$c" }"
+          # shellcheck disable=SC2086  # an -S line is a word list with no quoted spaces
+          iptables -I "$c" 1 ${r#-A "$c" } || warn "could not restore: $r"
+        done
+      fi
     done
-    echo "removed (if present)"
-    ;;
+    hlnt_restore_files "$b"
+    ran "systemctl daemon-reload"; systemctl daemon-reload || true
+    hlnt_backup_done "$b"
+  done < <(hlnt_backups_desc "$TOOL")
+  # A box that ran the first version has rules but no backup: remove them too.
+  for c in $CEILING_CHAINS; do
+    chain_exists "$c" || continue
+    nums=()
+    while IFS=$'\t' read -r n r; do [ "$(classify "$r")" = ours ] && nums+=("$n"); done < <(chain_rules "$c")
+    for ((i = ${#nums[@]} - 1; i >= 0; i--)); do
+      any=1; ran "iptables -D $c ${nums[$i]}"; iptables -D "$c" "${nums[$i]}"
+    done
+  done
+  if [ "$any" -eq 0 ]; then ok "nothing to revert"; else ok "reverted"; fi
+}
+
+do_status() {
+  local c rc=0
+  hdr "status: gossip connection ceiling on $GOSSIP_PORT"
+  if [ "$(id -u)" -ne 0 ]; then warn "not root: iptables may refuse to list rules"; fi
+  for c in $CEILING_CHAINS; do grade_chain "$c" || rc=1; done
+  for c in $CEILING_CHAINS; do
+    chain_exists "$c" || continue
+    say "counters ($c): $(iptables -L "$c" -v -n -x 2>/dev/null | awk -v t="$COMMENT" 'index($0, t) {print $1 " packets rejected"; exit}')"
+  done
+  if [ "$BOOT_UNIT" -eq 1 ]; then
+    if [ "$(systemctl is-enabled "$UNIT_NAME" 2>/dev/null || true)" = enabled ]; then
+      ok "$UNIT_NAME enabled (re-places the rule at boot)"
+    else
+      fail "$UNIT_NAME not enabled: the ceiling will be gone after a reboot"; rc=1
+    fi
+  fi
+  say "listener accept queue (Send-Q is the real depth):"
+  ss -ltn 2>/dev/null | awk -v p=":$GOSSIP_PORT" 'NR==1 || $4 ~ p"$" {print "       " $0}' || true
+  return "$rc"
+}
+
+case "$VERB" in
+  plan) do_plan ;;
+  apply) do_apply ;;
+  revert) do_revert ;;
+  status) do_status ;;
+  reassert) do_reassert ;;
 esac

@@ -14,8 +14,20 @@
 set -uo pipefail   # deliberately NOT -e: we want every check to run and report,
                    # not to abort at the first red line.
 
-CONF_NAME="99-zz-hl-node-network.conf"
+# Relative on purpose: child commands then carry the path the operator typed,
+# never an absolute path that may contain the node's program name (this
+# repository's own name does). See lib/hlnt.sh, argv_guard.
+HERE="$(dirname "${BASH_SOURCE[0]}")"
+# shellcheck source=lib/hlnt.sh
+. "$HERE/../lib/hlnt.sh"
+
+CONF_NAME="99-zz-hlnt-network.conf"
 FAILED=0
+# NIC whose root qdisc is graded (default: the default-route interface);
+# DO_QDISC=0 skips that check. PORTS: listeners shown in the backlog check.
+NIC="${NIC:-$(default_nic || true)}"
+DO_QDISC="${DO_QDISC:-1}"
+PORTS="${PORTS:-${GOSSIP_PORT:-4001} 4002 3001}"
 
 pass() { printf '\033[32mPASS\033[0m %-34s %s\n' "$1" "$2"; }
 fail() { printf '\033[31mFAIL\033[0m %-34s %s\n' "$1" "$2"; FAILED=1; }
@@ -66,12 +78,12 @@ printf '\n== module ==\n'
 # A tcp_congestion_control of bbr with tcp_bbr unavailable cannot happen (the
 # write would have been rejected), but the reverse — available now, not
 # persisted, gone after reboot — happens constantly.
-if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+if grep -qw bbr "$(p /proc/sys/net/ipv4/tcp_available_congestion_control)"; then
   pass "tcp_bbr available" "yes"
 else
   fail "tcp_bbr available" "no — tcp_congestion_control=bbr is being ignored"
 fi
-if grep -rqx tcp_bbr /etc/modules-load.d/ 2>/dev/null; then
+if grep -rqx tcp_bbr "$(p /etc/modules-load.d)/" 2>/dev/null; then
   pass "tcp_bbr persisted" "/etc/modules-load.d"
 else
   fail "tcp_bbr persisted" "not in /etc/modules-load.d — will be lost on reboot"
@@ -83,7 +95,7 @@ printf '\n== drop-in precedence ==\n'
 # `sysctl --system` or reboot. This check is the only thing that catches a box
 # whose runtime is correct only because someone applied a file by hand.
 later=""
-for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
+for f in "$(p /etc/sysctl.conf)" "$(p /etc/sysctl.d)"/*.conf "$(p /usr/lib/sysctl.d)"/*.conf; do
   [ -r "$f" ] || continue
   base="$(basename "$f")"
   [ "$base" = "$CONF_NAME" ] && continue
@@ -100,13 +112,37 @@ else
   pass "precedence" "nothing sorts after $CONF_NAME for the window keys"
 fi
 
+printf '\n== root qdisc ==\n'
+# default_qdisc=fq says nothing about the qdisc a NIC was brought up with: an
+# earlier drop-in (fq_codel on many cloud images) wins for any NIC that existed
+# before our file was read. Grade the NIC itself. Without fq, BBR has no pacing.
+if [ "$DO_QDISC" != 1 ]; then
+  info "root qdisc" "not checked (DO_QDISC=0)"
+elif [ -z "$NIC" ]; then
+  info "root qdisc" "no default-route interface found; set NIC="
+elif ! command -v tc >/dev/null 2>&1; then
+  fail "root qdisc" "tc not installed; cannot grade $NIC"
+else
+  qd="$(tc qdisc show dev "$NIC" 2>/dev/null)"
+  root="$(printf '%s\n' "$qd" | awk '/ root( |$)/{print $2; exit}')"
+  kids="$(printf '%s\n' "$qd" | awk '!/ root( |$)/ && /^qdisc/ {print $2}' | sort | uniq -c | awk '{printf "%s%sx%s", sep, $1, $2; sep=","}')"
+  if [ "$root" = fq ]; then
+    pass "$NIC root qdisc" "fq"
+  elif [ "$root" = mq ] && [ -n "$kids" ] && ! printf '%s\n' "$qd" | awk '!/ root( |$)/ && /^qdisc/ && $2 != "fq" {bad=1} END {exit !bad}'; then
+    pass "$NIC root qdisc" "mq with fq on every tx queue ($kids)"
+  else
+    fail "$NIC root qdisc" "${root:-?}${kids:+ ($kids)}; want fq (fix: sudo ./sysctl/network-tuning.sh apply)"
+  fi
+fi
+
 printf '\n== listener reality check (informational) ==\n'
 # somaxconn is a CEILING. What a listener actually got is its own listen(2)
 # backlog, visible as Send-Q on a LISTEN socket. A server using a stdlib bind()
 # that hardcodes 128 stays at 128 no matter what somaxconn says. This is not a
 # pass/fail — it is the number people assume they raised and did not.
 if command -v ss >/dev/null 2>&1; then
-  ss -ltn 2>/dev/null | awk 'NR==1 || $4 ~ /:(4001|4002|3001)$/ {printf "     %s\n", $0}'
+  port_re="$(printf '%s' "$PORTS" | tr -s ' ' '|')"
+  ss -ltn 2>/dev/null | awk -v re=":(${port_re})\$" 'NR==1 || $4 ~ re {printf "     %s\n", $0}'
   info "note" "Send-Q on a LISTEN row is the real accept-queue depth, not somaxconn"
 else
   info "ss" "not installed — skipping"
