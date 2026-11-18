@@ -111,19 +111,30 @@ is_ours() { head -1 "$(p "$DST")" 2>/dev/null | grep -qxF "$MARKER"; }
 # Supervisor processes and the unit each runs under (from its cgroup), read
 # from /proc: nothing is spawned with the program name in its argv.
 running_supervisors() {
-  local d c unit
+  local d c cg unit
   for d in "$(p /proc)"/[0-9]*; do
     c=""
     read -r c 2>/dev/null < "$d/comm" || continue
     [ "$c" = "$HLNT_VISOR_NAME" ] || continue
-    unit="$(tail -n1 "$d/cgroup" 2>/dev/null)"; unit="${unit##*/}"
-    case "$unit" in *.service) ;; *) unit="(no unit: tmux, nohup or a shell)" ;; esac
+    cg="$(tail -n1 "$d/cgroup" 2>/dev/null)"; unit="${cg##*/}"
+    case "$cg" in
+      # A supervisor inside a container runs on the container's own
+      # filesystem and data, not this unit's: report it, never count it as a
+      # second node on the same data (smoke on a host running one node under
+      # systemd and one in Docker, 2026-11-18).
+      */docker-*.scope|*/docker/*|*/libpod-*|*/cri-containerd-*|*/crio-*|*/lxc.payload.*|*/machine.slice/*)
+        unit="(container: $(printf '%s' "$unit" | sed -E 's/^(docker|libpod|cri-containerd|crio)-//; s/\.scope$//' | cut -c1-12))" ;;
+      *) case "$unit" in *.service) ;; *) unit="(no unit: tmux, nohup or a shell)" ;; esac ;;
+    esac
     printf '%s %s\n' "${d##*/}" "$unit"
   done
   return 0
 }
 
-conflicting_supervisors() { running_supervisors | awk -v u="$NODE_UNIT" '$2 != u'; }
+# Host supervisors under any other unit (or none). Containerised ones are
+# listed by running_supervisors but are not conflicts.
+conflicting_supervisors() { running_supervisors | awk -v u="$NODE_UNIT" '$2 != u && $2 != "(container:"'; }
+container_supervisors() { running_supervisors | awk '$2 == "(container:"'; }
 
 do_plan() {
   resolve
@@ -131,6 +142,8 @@ do_plan() {
   local tmp; tmp="$(mktemp)"; render > "$tmp"
   local others; others="$(conflicting_supervisors)"
   if [ -n "$others" ]; then fail "a supervisor is already running elsewhere: $others (apply will refuse)"; fi
+  local boxed; boxed="$(container_supervisors)"
+  if [ -n "$boxed" ]; then say "supervisor(s) in a container, not counted: ${boxed//$'\n'/; }"; fi
   if same_content "$tmp" "$DST"; then ok "nothing to change"; rm -f "$tmp"; return 0; fi
   if [ -e "$(p "$DST")" ] && ! is_ours; then
     would "REPLACE $DST, which this script did not write (needs --force; the old file is backed up)"

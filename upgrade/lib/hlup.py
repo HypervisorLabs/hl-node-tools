@@ -609,8 +609,12 @@ def safe_target(path):
     rename a temp file over the target; renamed over /dev/null, that replaces a device
     node every process on the box relies on."""
     real = os.path.realpath(path)
-    if real.startswith(("/dev/", "/proc/", "/sys/", "/run/udev")):
-        return False, f"refusing to write metrics to {real}"
+    # Check the path as given too: /dev/stdout or /proc/self/fd/1 resolve to a
+    # regular file when stdout is redirected to one, and renaming over that path
+    # would replace the symlink, not write the file.
+    for cand in (os.path.abspath(path), real):
+        if cand.startswith(("/dev/", "/proc/", "/sys/", "/run/udev")):
+            return False, f"refusing to write metrics to {cand}"
     if os.path.lexists(path) and not os.path.isfile(real):
         return False, f"refusing: {path} exists and is not a regular file"
     if not os.path.isdir(os.path.dirname(real) or "."):

@@ -171,6 +171,10 @@ do_revert() {
     say "reverting $(basename "$b")"
     if [ ! -e "$b/meta/timer-was-enabled" ]; then
       ran "systemctl disable --now $TIMER"; systemctl disable --now "$TIMER" >/dev/null 2>&1 || true
+      # Enabling the timer fires a run at once (OnBootSec has passed). Stop a
+      # run still in progress before its unit file goes, or it is left running
+      # as a "not-found" unit (smoke 2026-11-18).
+      ran "systemctl stop $SERVICE"; systemctl stop "$SERVICE" >/dev/null 2>&1 || true
     fi
     # The rules file may have been edited since apply: keep that copy.
     if [ -f "$(p "$CONF_DST")" ]; then cp -a "$(p "$CONF_DST")" "$b/meta/retention.conf.at-revert"; fi

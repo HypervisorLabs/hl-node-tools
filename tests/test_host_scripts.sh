@@ -289,7 +289,8 @@ check "relative data dir refused" bash -c '! ./disk/prune-node-data.sh plan --da
 
 section "disk/prune-timer.sh"
 fresh_root
-ME="$(id -un)"
+# The pruner refuses root; under sudo (a real box smoke) use another account.
+ME="$(id -un)"; [ "$ME" != root ] || ME="$(getent passwd 65534 | cut -d: -f1)"
 FAKE_UID=1000 ./disk/prune-timer.sh plan --user root > "$LOG" 2>&1; rc=$?
 check "the pruner never runs as root" [ "$rc" -eq 3 ]
 plan_is_readonly prune-timer ./disk/prune-timer.sh plan --user "$ME" --data-dir "$D"
@@ -322,6 +323,12 @@ check "ReadWritePaths is the whole home" grep -qx "ReadWritePaths=$MYHOME" "$U"
 check "neutral syslog identifier" grep -qx 'SyslogIdentifier=hlsup' "$U"
 check "the unit is not enabled or started" [ ! -e "$FAKE/systemd/hlsup.service.enabled" ]
 check "status exits 0" ./systemd/install-supervisor-unit.sh status
+mkdir -p "$HLNT_ROOT/proc/4242"; printf '%s\n' "hl-""visor" > "$HLNT_ROOT/proc/4242/comm"
+echo "0::/system.slice/docker-d4bbf535d232446f9cea2dee7f5904c1.scope" > "$HLNT_ROOT/proc/4242/cgroup"
+check "a supervisor in a Docker container is not a conflict" bash -c "./systemd/install-supervisor-unit.sh plan --user '$ME' --home '$MYHOME' | grep -q 'in a container, not counted' && ! ./systemd/install-supervisor-unit.sh plan --user '$ME' --home '$MYHOME' | grep -q 'already running elsewhere'"
+echo "0::/user.slice/user-1000.slice/session-3.scope" > "$HLNT_ROOT/proc/4242/cgroup"
+check "a supervisor under no unit is still a conflict" bash -c "./systemd/install-supervisor-unit.sh plan --user '$ME' --home '$MYHOME' | grep -q 'already running elsewhere: 4242 (no unit'"
+rm -rf "$HLNT_ROOT/proc/4242"
 printf 'operator unit\n' > "$HLNT_ROOT/etc/systemd/system/other.service"
 check "a unit this script did not write is not replaced without --force" bash -c "./systemd/install-supervisor-unit.sh apply --user '$ME' --home '$MYHOME' --unit other.service >/dev/null 2>&1; [ \$? -eq 3 ]"
 rm -f "$HLNT_ROOT/etc/systemd/system/other.service"

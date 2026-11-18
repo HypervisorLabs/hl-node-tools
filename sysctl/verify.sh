@@ -29,8 +29,9 @@ NIC="${NIC:-$(default_nic || true)}"
 DO_QDISC="${DO_QDISC:-1}"
 PORTS="${PORTS:-${GOSSIP_PORT:-4001} 4002 3001}"
 
-pass() { printf '\033[32mPASS\033[0m %-34s %s\n' "$1" "$2"; }
-fail() { printf '\033[31mFAIL\033[0m %-34s %s\n' "$1" "$2"; FAILED=1; }
+if [ -t 1 ]; then _g=$'\033[32m'; _r=$'\033[31m'; _o=$'\033[0m'; else _g=; _r=; _o=; fi
+pass() { printf '%sPASS%s %-34s %s\n' "$_g" "$_o" "$1" "$2"; }
+fail() { printf '%sFAIL%s %-34s %s\n' "$_r" "$_o" "$1" "$2"; FAILED=1; }
 info() { printf '     %-34s %s\n' "$1" "$2"; }
 
 # check <key> <test> <expected-description>
@@ -150,8 +151,8 @@ fi
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then
-  printf '\033[32mAll checks passed.\033[0m\n'
+  printf '%sAll checks passed.%s\n' "$_g" "$_o"
 else
-  printf '\033[31mOne or more checks failed — see FAIL lines above.\033[0m\n'
+  printf '%sOne or more checks failed — see FAIL lines above.%s\n' "$_r" "$_o"
 fi
 exit "$FAILED"
