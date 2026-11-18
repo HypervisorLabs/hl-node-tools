@@ -1,7 +1,29 @@
 # systemd
 
-- `hl-node-supervisor.service.example` — a commented unit for the node
-  supervisor. Substitute `@NODE_USER@` / `@NODE_HOME@` and your own flag set.
+- `install-supervisor-unit.sh` — renders the unit below and installs it, with a
+  backup and an undo (`plan | apply | revert | status`). It never enables or
+  starts the unit, refuses to replace a unit file it did not write (without
+  `--force`, after a backup), refuses while a supervisor already runs under
+  another unit or none (a second unit would start a second node on the same
+  data), and refuses `revert` while the unit runs.
+
+  ```bash
+  ./systemd/install-supervisor-unit.sh plan --user <node-user>
+  sudo ./systemd/install-supervisor-unit.sh apply --user <node-user> --exec-args "run-non-validator --serve-info"
+  sudo systemctl enable --now hlsup.service
+  journalctl -t hlsup -n 200
+  ```
+
+  Defaults: unit `hlsup.service`, home from the user's passwd entry, the
+  supervisor binary in that home, journal tag `hlsup`. Pass the unit name and
+  binary path in `--env-file` (`NODE_UNIT=`, `VISOR_PATH=`) if they contain a
+  program name, so they never appear on a command line.
+- `supervisor.service.example` — the commented unit (was
+  `hl-node-supervisor.service.example`). Placeholders: `@NODE_USER@`,
+  `@NODE_GROUP@`, `@NODE_HOME@`, `@VISOR_PATH@`, `@EXEC_ARGS@`, `@SYSLOG_ID@`.
+  `ReadWritePaths` is the whole home: the supervisor replaces the node binary
+  and keeps its gossip override file there, and with only `hl/` writable under
+  `ProtectSystem=strict` a release cannot land.
 - `10-local-overrides.conf.example` — drop-in template for per-box settings.
 - `safe-log-tail.py` — journal tail that keeps the unit name out of argv.
 

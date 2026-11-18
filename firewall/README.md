@@ -1,10 +1,22 @@
 # Firewall
 
 ```bash
-./gossip-connection-ceiling.sh --dry-run
-sudo ./gossip-connection-ceiling.sh --apply
-./gossip-connection-ceiling.sh --status      # rules, counters, real queue depth
+sudo ./gossip-connection-ceiling.sh plan
+sudo ./gossip-connection-ceiling.sh apply     # rule at position 1 + boot unit
+sudo ./gossip-connection-ceiling.sh status    # position, counters, real queue depth
+sudo ./gossip-connection-ceiling.sh revert
 ```
+
+Options: `--port` (`GOSSIP_PORT`, 4001), `--ceiling` (`GOSSIP_CONN_CEILING`, 24),
+`--chains "INPUT FORWARD DOCKER-USER"` (`CEILING_CHAINS`, default `INPUT`),
+`--no-boot-unit`, `--env-file FILE`. The old `--dry-run`, `--apply`, `--status`,
+`--remove` and `--forward` flags still work.
+
+| where the node runs | chain |
+|---|---|
+| on the host network | `INPUT` |
+| in a network namespace, traffic DNAT'd in from the host | `FORWARD` (host-side inbound never reaches the host's `INPUT`) |
+| in a Docker container with a published port | `DOCKER-USER`, matched on the **original** destination port (conntrack), so `-p 4001:<other>` still matches |
 
 A **global concurrent-connection ceiling** on TCP/4001, the node's gossip port.
 `ceiling.nft` is the same rule for nftables. The full reasoning is in the header
@@ -35,5 +47,21 @@ exactly that: another firewall script re-inserted its own jump at position 1 on
 every start and quietly demoted the ceiling below it.
 
 Anything that rebuilds your chains (a firewall unit, `ufw reload`, fail2ban,
-docker) will demote it again. Re-run `--apply` after such an event, check
-`--status` for the rule's position, and confirm the counters actually climb.
+docker) will demote it again. So:
+
+- `status` grades the rule's **position** (rule 1), not its presence, and fails
+  when anything sits above it;
+- `apply` installs `hlnt-gossip-ceiling.service`, which re-places the rule at
+  position 1 at every boot, ordered after netfilter-persistent, ufw, firewalld
+  and docker; without it the rule is simply gone after a reboot;
+- `apply` purges **every** global (mask 0) connlimit rule on the port before it
+  inserts its own. An exact-match delete would leave a ceiling from an older
+  value in the chain, where the first, lower one wins and a change of value
+  silently does nothing. Someone else's purged rule is recorded and `revert`
+  puts it back; a per-source connlimit is reported and left alone.
+
+After `ufw reload` or a docker restart, run `status`; if it fails, `apply`
+again (or restart the boot unit). Confirm the counters actually climb.
+
+Purge-then-insert leaves a sub-millisecond window with no ceiling. That is the
+safe direction: an absent ceiling fails open, admitting peers.

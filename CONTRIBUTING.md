@@ -18,8 +18,12 @@ hardware, that is a useful finding; say how you established it.
 - Shell and Python 3.10+ only. Python: standard library only (the one exception,
   `systemd/safe-log-tail.py`, documents its dependency and its dependency-free
   alternative).
-- Bash scripts: `set -euo pipefail`, `shellcheck` clean, and a `--dry-run` or
-  report-only default for anything that mutates a box.
+- Bash scripts: `set -euo pipefail` and `shellcheck` clean. A script that
+  changes a box takes the four verbs from `lib/hlnt.sh` (`plan`, `apply`,
+  `revert`, `status`), backs up before it changes anything, and gets a case in
+  `tests/test_host_scripts.sh`. Run `bash tests/run.sh` before you send it.
+- Never write the node's or the supervisor's program name literally in code, and
+  never give an installed file, unit or path one (see the top-level README).
 - Comment *why*, not *what*. A line saying `# set rmem_max to 32 MiB` is noise;
   the reason 32 MiB rather than 16 is the part a reader cannot reconstruct.
 - Traps and wrong turns are content. If you fixed something that looked correct

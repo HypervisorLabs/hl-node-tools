@@ -21,39 +21,77 @@ final number.
 
 ## Tools
 
+Every host script takes the same four verbs, described [below](#one-interface-plan-apply-revert-status):
+`plan`, `apply`, `revert`, `status`.
+
 | Path | What it is | Run it when |
 |---|---|---|
-| [`sysctl/99-zz-hl-node-network.conf`](sysctl/) | Kernel network tuning: BBR + fq, 32 MiB socket-buffer ceilings, fast keepalive, deeper backlogs. Every line commented. | On every node box, before it starts pulling blocks. |
-| [`sysctl/apply.sh`](sysctl/apply.sh) | Idempotent installer. `--dry-run`. Loads and persists the BBR module, shows before/after, and warns about any drop-in that would override you. | To apply or to reconcile a box. |
-| [`sysctl/verify.sh`](sysctl/verify.sh) | Reads the **live** values back and grades them. Read-only, no root. | In monitoring, after a reboot, or any time you want evidence rather than intent. |
-| [`systemd/hl-node-supervisor.service.example`](systemd/) | A commented unit for the node supervisor: restart policy, `LimitNOFILE`, the per-UID `LimitNPROC` trap, `TasksMax`, OOM protection, sandboxing. | Standing up a node as a service. |
+| [`sysctl/network-tuning.sh`](sysctl/) | Kernel network tuning: BBR + fq, 32 MiB socket-buffer ceilings, fast keepalive, deeper backlogs (every line commented in `99-zz-hlnt-network.conf`), **and fq on the NIC's root qdisc**, now and at every boot. Loads and persists the BBR module, warns about any drop-in that would override it. | On every node box, before it starts pulling blocks. |
+| [`sysctl/verify.sh`](sysctl/verify.sh) | Reads the **live** values back and grades them, including the NIC's root qdisc. Read-only, no root. | In monitoring, after a reboot, or any time you want evidence rather than intent. |
+| [`systemd/install-supervisor-unit.sh`](systemd/) | Renders and installs a commented unit for the node supervisor (`supervisor.service.example`): restart policy, `LimitNOFILE`, the per-UID `LimitNPROC` trap, OOM protection, sandboxing that still lets the supervisor upgrade the node. Never starts it; refuses if a supervisor already runs elsewhere. | Standing up a node as a service. |
 | [`systemd/10-local-overrides.conf.example`](systemd/) | Drop-in template, including the "list directives append, they do not replace" trap. | Per-box overrides you do not want a unit update to eat. |
 | [`systemd/safe-log-tail.py`](systemd/safe-log-tail.py) | Tails a unit's journal **without the unit name in argv** — see the self-scan trap below. | If you cannot set a neutral `SyslogIdentifier=`. |
-| [`firewall/gossip-connection-ceiling.sh`](firewall/) | Global concurrent-connection ceiling on TCP/4001 (iptables). `--dry-run`, `--status`, `--remove`. | On any node that is reachable from the open internet. |
+| [`firewall/gossip-connection-ceiling.sh`](firewall/) | Global concurrent-connection ceiling on TCP/4001 (iptables), graded by **position**, re-placed at boot; `INPUT`, `FORWARD` (namespaces) or `DOCKER-USER` (containers). | On any node that is reachable from the open internet. |
 | [`firewall/ceiling.nft`](firewall/ceiling.nft) | Same rule in nftables. | If you run nftables. |
-| [`disk/prune-node-data.sh`](disk/) | Age-based pruner for the node's `--write-*` output. **Dry run by default.** | On any node with write flags enabled. Which is most of them. |
+| [`disk/prune-node-data.sh`](disk/) | Retention pruner for the node's `--write-*` output: age rules, keep-newest-N for snapshots, age-gated empty-directory cleanup, a report of big directories no rule covers. **Plan by default.** | On any node with write flags enabled. Which is most of them. |
+| [`disk/prune-timer.sh`](disk/) | Runs the pruner every 10 minutes as the node's user, from a systemd timer. | Once the pruner's plan reads right on your box. |
 | [`upgrade/preflight.sh`](upgrade/) | Grades a node box PASS/WARN/FAIL for surviving the next hardfork: supervisor present and current, release current (gpg + metadata hash verified), lag, freeze status, disk, restart hygiene. Read-only, `--json`. | Before every network upgrade, and in monitoring. |
 | [`upgrade/fork-watch.sh`](upgrade/) | Every 30 s, classifies the node against a fork from its own files (`FORK_PENDING`, `BEHIND_AT_FREEZE`, `FROZEN_OLD_VERSION`, `RESTART_LOOP`, `RECOVERED`...). node_exporter metrics, webhook, opt-in auto-recover. | Always, from the timer in `upgrade/systemd/`. |
 | [`upgrade/recover.sh`](upgrade/) | Installs the current signed release (and supervisor) into the supervisor's layout and restarts the unit once; guides a state reset. **Dry run by default.** | When a node missed a fork or is stuck at the freeze height. |
-| [`host/apply-restart-hygiene.sh`](host/) | Stops apt/needrestart from restarting your node, and stops a brute-force flood from permanently latching sshd. Debian/Ubuntu. | Once, on a new box. |
+| [`host/restart-hygiene.sh`](host/) | Stops apt/needrestart from restarting your node, and stops a brute-force flood from permanently latching sshd (service **and** socket). Debian/Ubuntu. | Once, on a new box. |
 
 ## Quick start on a fresh node box
 
+Clone it under a directory name **without** `hl-node` or `hl-visor` in it, and
+run everything by a relative path from inside it. The scripts refuse to run
+from a path that contains either name; [the trap below](#-the-trap-that-will-bite-you-first)
+explains why.
+
 ```bash
-git clone <this repo> /opt/hl-node-tools && cd /opt/hl-node-tools
+git clone <this repo> /opt/hlnt && cd /opt/hlnt
 
-sudo ./sysctl/apply.sh --dry-run     # read it
-sudo ./sysctl/apply.sh
-./sysctl/verify.sh
+./sysctl/network-tuning.sh plan          # read it
+sudo ./sysctl/network-tuning.sh apply
+./sysctl/network-tuning.sh status
 
-sudo ./host/apply-restart-hygiene.sh              # status only
-sudo ./host/apply-restart-hygiene.sh --apply
+./host/restart-hygiene.sh plan
+sudo ./host/restart-hygiene.sh apply
 
-sudo ./firewall/gossip-connection-ceiling.sh --dry-run
-sudo ./firewall/gossip-connection-ceiling.sh --apply
+sudo ./firewall/gossip-connection-ceiling.sh plan
+sudo ./firewall/gossip-connection-ceiling.sh apply
 
-./disk/prune-node-data.sh --dry-run               # then wire it to a timer
+sudo -u <node-user> ./disk/prune-node-data.sh plan
+sudo ./disk/prune-timer.sh apply --user <node-user>
 ```
+
+## One interface: plan, apply, revert, status
+
+| verb | does | root |
+|---|---|---|
+| `plan` | Prints exactly what `apply` would change. Reads only: the tests run it on a read-only root and fail on any write. | usually no |
+| `apply` | Makes the change. Idempotent: a box already in the wanted state is left alone and no backup is taken. Every file it replaces or removes is backed up first. | yes |
+| `revert` | Undoes every `apply` not yet reverted, newest first, from those backups: files, sysctl values, timer states, firewall rules. A box never applied is a no-op. | yes |
+| `status` | Reads the **live** state back and grades it. Exit 0 = in the wanted state, 1 = not. | depends |
+
+- Exit codes: 0 ok, 1 not in the wanted state, 2 usage, 3 refused for safety
+  (the message says what to do), 64 refused by the argv guard.
+- Input: flags, or `--env-file FILE` with `KEY=VALUE` lines (`NODE_UNIT`,
+  `NODE_USER`, `NODE_HOME`, `VISOR_PATH`, `DATA_DIR`, `GOSSIP_PORT`,
+  `GOSSIP_CONN_CEILING`, `CEILING_CHAINS`, `NIC`, `RETENTION_CONFIG`,
+  `STATE_DIR`, `EXEC_ARGS`, `SYSLOG_ID`). The file is parsed, never sourced.
+  One facts file can serve every script.
+- Backups: `/var/lib/hlnt/<tool>/<UTC stamp>/` (or `STATE_DIR`), never next to
+  the file backed up.
+- Installed names carry no program name: `/etc/hlnt/`,
+  `/usr/local/libexec/hlnt/`, units `hlnt-*`. Files the first version installed
+  under other names are migrated by `apply` and restored by `revert`.
+- Nothing restarts the node. A step that would need a restart says so and stops.
+- The older flags (`--dry-run`, `--apply`, `--status`, `--remove`) and entry
+  points (`sysctl/apply.sh`, `host/apply-restart-hygiene.sh`) still work.
+
+Tests: `bash tests/run.sh` (shellcheck, then every verb of every host script
+against a fake root with fake `systemctl`/`iptables`/`sysctl`/`tc`, then the
+upgrade kit's tests). No root needed and nothing on the machine is changed.
 
 ## What these numbers are based on
 
@@ -96,6 +134,14 @@ is a *concurrency* resource and needs a *concurrency* rule. See `firewall/`.
 before they will keep serving you. A blanket DROP does not restrict who may
 consume from you, it restricts who is willing to keep feeding you — and it
 reproduces the exact wedge you were trying to repair.
+
+**`default_qdisc = fq` does not put fq on your NIC.** It applies only to qdiscs
+created after the sysctl lands. On common cloud images an earlier drop-in sets
+fq_codel and the NIC is brought up with it first, so `sysctl` reads fq while the
+NIC runs fq_codel. We measured that on a production box with BBR in use: the
+connection to a peer ~240 ms away on a lossy path burst-lost and was dropped
+about 25 times in 15 minutes. BBR needs fq for pacing. `network-tuning.sh` puts fq on the root qdisc
+and `verify.sh` grades the NIC, not the sysctl.
 
 **Sysctl drop-in order is a real bug, not a style point.** `/etc/sysctl.d/*.conf`
 is applied in lexical order and the last write wins. We carried a 32 MiB window
