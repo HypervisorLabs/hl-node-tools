@@ -1,3 +1,12 @@
+<p align="center">
+  <img src=".github/assets/hl-node-tools-readme-banner-1600x440.png" width="100%" alt="hl-node-tools: tune the host your node runs on. Plan, apply, revert.">
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src=".github/assets/badge-oss-mit.svg" height="26" alt="License: MIT, open source"></a>
+  <a href="#one-interface-plan-apply-revert-status"><img src=".github/assets/badge-node-verbs.svg" height="26" alt="Interface: plan, apply, revert, status"></a>
+</p>
+
 # hl-node-tools
 
 Host tuning and operations scripts for running a **Hyperliquid node** (`hl-visor`

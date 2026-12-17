@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 26" width="360" height="26">
+  <rect x="0.5" y="0.5" width="359" height="25" rx="6" fill="#091124" stroke="#223556"/>
+  <path d="M 102 1 H 354 A 5 5 0 0 1 359 6 V 20 A 5 5 0 0 1 354 25 H 102 Z" fill="#00F0D0" fill-opacity="0.14"/>
+  <line x1="102" y1="1" x2="102" y2="25" stroke="#223556"/>
+  <g transform="translate(13 13) scale(0.025) translate(-512 -512)">
+    <path d="M 337.00 271.00 A 15 15 0 0 1 352.00 256.00 L 393.00 256.00 A 16 16 0 0 1 409.00 272.00 L 409.00 432.00 A 24 24 0 0 0 433.00 456.00 L 654.20 456.00 A 14 14 0 0 1 664.10 460.10 L 743.90 539.90 A 14 14 0 0 1 748.00 549.80 L 748.00 751.00 A 16 16 0 0 1 732.00 767.00 L 630.00 767.00 A 16 16 0 0 1 614.00 751.00 L 614.00 612.00 A 24 24 0 0 0 590.00 588.00 L 434.00 588.00 A 24 24 0 0 0 410.00 612.00 L 410.00 751.00 A 16 16 0 0 1 394.00 767.00 L 361.80 767.00 A 14 14 0 0 1 351.90 762.90 L 279.10 690.10 A 14 14 0 0 1 275.00 680.20 L 275.00 334.00 A 15 15 0 0 1 290.00 319.00 L 317.00 319.00 A 20 20 0 0 0 337.00 299.00 Z" fill="#EDF2FB"/>
+    <rect x="614" y="256" width="134" height="136" rx="20" fill="#00F0D0"/>
+  </g>
+  <text x="26" y="17" fill="#9FB3CE" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="600">INTERFACE</text>
+  <text x="113" y="17" fill="#00F0D0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700">PLAN · APPLY · REVERT · STATUS</text>
+</svg>
